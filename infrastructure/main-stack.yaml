@@ -1,0 +1,900 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  NexShop E-Commerce - Infraestructura III - Universidad ICESI
+  Stack principal: VPC, ALB, ASG (Node.js), RDS MySQL, CloudWatch, SNS.
+  Restricciones: max 9 EC2, RDS db.t3.micro sin Multi-AZ, IAM read-only (usa LabInstanceProfile).
+
+# =============================================================================
+# PARAMETROS - Valores que el usuario ingresa al momento de crear el stack
+# =============================================================================
+Parameters:
+
+  EnvironmentName:
+    Type: String
+    Default: "nexshop"
+    Description: >
+      Prefijo para nombrar todos los recursos. Ejemplo: nexshop
+      Evita usar espacios o caracteres especiales.
+
+  DBUsername:
+    Type: String
+    Default: "nexshopadmin"
+    MinLength: 4
+    MaxLength: 16
+    AllowedPattern: "[a-zA-Z][a-zA-Z0-9]*"
+    Description: >
+      Nombre de usuario para la base de datos RDS.
+      Solo letras y numeros, debe comenzar con una letra.
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    Description: >
+      Contrasena para la base de datos RDS.
+      Minimo 8 caracteres. Este valor queda oculto en la consola.
+
+  DBName:
+    Type: String
+    Default: "nexshop_db"
+    Description: "Nombre de la base de datos a crear dentro de RDS."
+
+  NotificationEmail:
+    Type: String
+    Description: >
+      Tu correo electronico para recibir alertas de CloudWatch.
+      Ejemplo: tu.correo@gmail.com
+
+  AsgMinInstances:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 2
+    Description: "Numero minimo de instancias EC2 en el Auto Scaling Group."
+
+  AsgDesiredInstances:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 6
+    Description: "Numero deseado de instancias EC2 activas en condiciones normales."
+
+  AsgMaxInstances:
+    Type: Number
+    Default: 6
+    MinValue: 2
+    MaxValue: 6
+    Description: >
+      Numero maximo de instancias. MAX 6 para respetar el limite del sandbox
+      (1 Bastion + 6 App = 7, dejando 2 de margen para el limite de 9).
+
+# =============================================================================
+# RECURSOS
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # SECCION 1: VPC Y RED
+  # La VPC es la red privada virtual que aislara toda nuestra infraestructura.
+  # ---------------------------------------------------------------------------
+
+  NexShopVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      # /16 nos da 65,536 direcciones IP. Mas que suficiente.
+      EnableDnsHostnames: true
+      # Permite que los recursos dentro de la VPC tengan nombres DNS.
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-vpc"
+        - Key: Project
+          Value: NexShop
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # Internet Gateway: la "puerta de entrada" a internet para la VPC
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-igw"
+        - Key: Project
+          Value: NexShop
+
+  # Adjuntar el Internet Gateway a nuestra VPC
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref NexShopVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ---------------------------------------------------------------------------
+  # SUBREDES PUBLICAS: Aqui vive el ALB (Load Balancer) y el Bastion Host.
+  # Tienen acceso directo a internet. Necesitamos 2 en diferentes zonas
+  # de disponibilidad (AZ) porque el ALB lo exige.
+  # ---------------------------------------------------------------------------
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref NexShopVPC
+      CidrBlock: 10.0.1.0/24
+      # /24 nos da 256 IPs para esta subred.
+      AvailabilityZone: !Select [0, !GetAZs '']
+      # !Select [0, !GetAZs ''] = primera zona de disponibilidad disponible
+      MapPublicIpOnLaunch: true
+      # Los recursos en esta subred reciben IP publica automaticamente
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-subnet-1"
+        - Key: Type
+          Value: Public
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref NexShopVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      # Segunda zona de disponibilidad
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-subnet-2"
+        - Key: Type
+          Value: Public
+
+  # ---------------------------------------------------------------------------
+  # SUBREDES PRIVADAS PARA LA APP (Node.js):
+  # Las instancias EC2 con la aplicacion van aqui.
+  # NO tienen IP publica directa. Solo reciben trafico desde el ALB.
+  # ---------------------------------------------------------------------------
+
+  PrivateAppSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref NexShopVPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-app-subnet-1"
+        - Key: Type
+          Value: Private-App
+
+  PrivateAppSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref NexShopVPC
+      CidrBlock: 10.0.4.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-app-subnet-2"
+        - Key: Type
+          Value: Private-App
+
+  # ---------------------------------------------------------------------------
+  # SUBREDES PRIVADAS PARA RDS:
+  # La base de datos vive aqui. Totalmente aislada.
+  # Solo acepta conexiones desde las instancias de la App.
+  # ---------------------------------------------------------------------------
+
+  PrivateDBSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref NexShopVPC
+      CidrBlock: 10.0.5.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-db-subnet-1"
+        - Key: Type
+          Value: Private-DB
+
+  PrivateDBSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref NexShopVPC
+      CidrBlock: 10.0.6.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-db-subnet-2"
+        - Key: Type
+          Value: Private-DB
+
+  # ---------------------------------------------------------------------------
+  # NAT GATEWAY:
+  # Permite que las instancias en subredes PRIVADAS accedan a internet
+  # (para descargar Node.js, paquetes npm, etc.) pero sin ser accesibles
+  # desde internet. Es como una conexion de solo salida.
+  # Necesita una IP Elastica (publica fija).
+  # ---------------------------------------------------------------------------
+
+  NatGatewayEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-nat-eip"
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      # El NAT Gateway vive en una subred PUBLICA
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-nat-gw"
+        - Key: Project
+          Value: NexShop
+
+  # ---------------------------------------------------------------------------
+  # TABLAS DE ENRUTAMIENTO:
+  # Le dicen a los paquetes de red a donde ir.
+  # ---------------------------------------------------------------------------
+
+  # Tabla para subredes publicas: todo va al Internet Gateway
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref NexShopVPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-rt"
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      # 0.0.0.0/0 significa "cualquier destino"
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # Tabla para subredes privadas: el trafico de salida va al NAT Gateway
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref NexShopVPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-rt"
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateAppSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateAppSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------------------
+  # SECCION 2: SECURITY GROUPS (Cortafuegos a nivel de instancia)
+  # ---------------------------------------------------------------------------
+
+  # SG para el ALB: acepta trafico HTTP/HTTPS de cualquier persona en internet
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Permite trafico HTTP y HTTPS desde internet hacia el ALB"
+      VpcId: !Ref NexShopVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: "HTTP desde cualquier IP"
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: "HTTPS desde cualquier IP"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-alb-sg"
+        - Key: Project
+          Value: NexShop
+
+  # SG para la App Node.js: SOLO acepta trafico en puerto 3000 desde el ALB
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Permite puerto 3000 exclusivamente desde el ALB"
+      VpcId: !Ref NexShopVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+          Description: "Node.js puerto 3000 solo desde el ALB"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-app-sg"
+        - Key: Project
+          Value: NexShop
+
+  # SG para RDS: SOLO acepta MySQL (3306) desde las instancias App
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Permite MySQL 3306 exclusivamente desde instancias App"
+      VpcId: !Ref NexShopVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: "MySQL solo desde las instancias de la aplicacion"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-rds-sg"
+        - Key: Project
+          Value: NexShop
+
+  # SG para el Bastion Host (usamos SSM, no SSH, por eso no hay reglas de entrada)
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Bastion Host - acceso via SSM Session Manager (sin puertos abiertos)"
+      VpcId: !Ref NexShopVPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-bastion-sg"
+        - Key: Project
+          Value: NexShop
+
+  # ---------------------------------------------------------------------------
+  # SECCION 3: BASTION HOST
+  # Una instancia pequeña en la subred publica que sirve como punto de acceso
+  # seguro via AWS Systems Manager Session Manager (sin SSH tradicional).
+  # ---------------------------------------------------------------------------
+
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t2.micro
+      # AMI de Amazon Linux 2 - se resuelve dinamicamente con SSM Parameter Store
+      ImageId: !Sub "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}"
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      IamInstanceProfile: LabInstanceProfile
+      # LabInstanceProfile es el perfil IAM preexistente en el Sandbox de AWS Academy
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-bastion"
+        - Key: Project
+          Value: NexShop
+        - Key: Role
+          Value: Bastion
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          yum update -y
+          yum install -y amazon-ssm-agent mysql
+          systemctl enable amazon-ssm-agent
+          systemctl start amazon-ssm-agent
+          echo "Bastion Host listo - NexShop" > /home/ec2-user/bastion-ready.txt
+
+  # ---------------------------------------------------------------------------
+  # SECCION 4: APPLICATION LOAD BALANCER (ALB)
+  # Distribuye el trafico entrante entre todas las instancias EC2 del ASG.
+  # Es el unico punto de entrada a la aplicacion desde internet.
+  # ---------------------------------------------------------------------------
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${EnvironmentName}-alb"
+      Scheme: internet-facing
+      # internet-facing = recibe trafico de internet
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+        # El ALB necesita estar en al menos 2 subredes publicas en diferentes AZ
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-alb"
+        - Key: Project
+          Value: NexShop
+
+  # Target Group: define a que instancias y puerto envia el trafico el ALB
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${EnvironmentName}-tg"
+      Port: 3000
+      Protocol: HTTP
+      VpcId: !Ref NexShopVPC
+      TargetType: instance
+      # Health Check: el ALB verifica que la app responda antes de enviarle trafico
+      HealthCheckEnabled: true
+      HealthCheckPath: /health
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "3000"
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-tg"
+        - Key: Project
+          Value: NexShop
+
+  # Listener: define que hace el ALB cuando recibe trafico en el puerto 80
+  ALBListenerHTTP:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # SECCION 5: LAUNCH TEMPLATE Y AUTO SCALING GROUP
+  # Launch Template: "receta" para crear instancias EC2 identicas.
+  # ASG: crea/destruye instancias automaticamente segun la carga.
+  # ---------------------------------------------------------------------------
+
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    # Espera a que RDS este creado para tener su endpoint disponible en el UserData
+    DependsOn: RDSInstance
+    Properties:
+      LaunchTemplateName: !Sub "${EnvironmentName}-lt"
+      LaunchTemplateData:
+        InstanceType: t2.micro
+        ImageId: !Sub "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}"
+        SecurityGroupIds:
+          - !Ref AppSecurityGroup
+        IamInstanceProfile:
+          Name: LabInstanceProfile
+        # UserData: script que se ejecuta la primera vez que arranca la instancia
+        UserData:
+          Fn::Base64:
+            !Sub |
+              #!/bin/bash
+              set -e
+              exec > /var/log/nexshop-userdata.log 2>&1
+              echo "=== Iniciando UserData NexShop ==="
+              date
+
+              # 1. Actualizar el sistema operativo
+              echo "--- Paso 1: Actualizando sistema ---"
+              yum update -y
+
+              # 2. Instalar Node.js 18.x usando el repositorio oficial de NodeSource
+              echo "--- Paso 2: Instalando Node.js 18 ---"
+              curl -fsSL https://rpm.nodesource.com/setup_18.x | bash -
+              yum install -y nodejs
+              node --version
+              npm --version
+
+              # 3. Instalar y activar SSM Agent (para acceso seguro sin SSH)
+              echo "--- Paso 3: Activando SSM Agent ---"
+              yum install -y amazon-ssm-agent
+              systemctl enable amazon-ssm-agent
+              systemctl start amazon-ssm-agent
+
+              # 4. Instalar PM2 (mantiene Node.js corriendo como servicio)
+              echo "--- Paso 4: Instalando PM2 ---"
+              npm install -g pm2
+
+              # 5. Crear la estructura de directorios de la aplicacion
+              echo "--- Paso 5: Creando directorio de la app ---"
+              mkdir -p /opt/nexshop
+              cd /opt/nexshop
+
+              # 6. Crear package.json
+              cat > /opt/nexshop/package.json << 'EOF'
+              {
+                "name": "nexshop-api",
+                "version": "1.0.0",
+                "description": "NexShop E-Commerce API - Infraestructura III ICESI",
+                "main": "app.js",
+                "scripts": {
+                  "start": "node app.js",
+                  "dev": "nodemon app.js"
+                },
+                "dependencies": {
+                  "express": "^4.18.2",
+                  "sequelize": "^6.35.0",
+                  "mysql2": "^3.6.0",
+                  "dotenv": "^16.3.1",
+                  "cors": "^2.8.5",
+                  "helmet": "^7.1.0",
+                  "morgan": "^1.10.0"
+                }
+              }
+              EOF
+
+              # 7. Instalar dependencias
+              echo "--- Paso 6: Instalando dependencias npm ---"
+              cd /opt/nexshop && npm install
+
+              # 8. Crear archivo de variables de entorno
+              # Nota: DB_HOST se obtiene del endpoint de RDS via CloudFormation !Sub
+              echo "--- Paso 7: Creando archivo .env ---"
+              cat > /opt/nexshop/.env << EOF
+              PORT=3000
+              NODE_ENV=production
+              DB_HOST=${RDSInstance.Endpoint.Address}
+              DB_PORT=3306
+              DB_NAME=${DBName}
+              DB_USER=${DBUsername}
+              DB_PASS=${DBPassword}
+              EOF
+
+              # 9. Crear la aplicacion Express placeholder
+              # (sera reemplazada por el codigo real del e-commerce)
+              echo "--- Paso 8: Creando app.js placeholder ---"
+              cat > /opt/nexshop/app.js << 'APPEOF'
+              require('dotenv').config();
+              const express = require('express');
+              const helmet = require('helmet');
+              const morgan = require('morgan');
+              const cors = require('cors');
+              const { Sequelize } = require('sequelize');
+
+              const app = express();
+              const PORT = process.env.PORT || 3000;
+
+              // Middlewares de seguridad
+              app.use(helmet());
+              app.use(morgan('combined'));
+              app.use(cors());
+              app.use(express.json());
+              app.use(express.urlencoded({ extended: true }));
+
+              // Conexion a la base de datos RDS
+              const sequelize = new Sequelize(
+                process.env.DB_NAME,
+                process.env.DB_USER,
+                process.env.DB_PASS,
+                {
+                  host: process.env.DB_HOST,
+                  port: process.env.DB_PORT || 3306,
+                  dialect: 'mysql',
+                  logging: false,
+                  pool: { max: 5, min: 0, acquire: 30000, idle: 10000 }
+                }
+              );
+
+              // === RUTAS ===
+
+              // Health Check - CRITICO para que el ALB sepa que la instancia esta OK
+              app.get('/health', async (req, res) => {
+                try {
+                  await sequelize.authenticate();
+                  res.status(200).json({
+                    status: 'OK',
+                    service: 'NexShop API',
+                    database: 'Connected',
+                    timestamp: new Date().toISOString()
+                  });
+                } catch (error) {
+                  res.status(200).json({
+                    status: 'OK',
+                    service: 'NexShop API',
+                    database: 'Connecting...',
+                    timestamp: new Date().toISOString()
+                  });
+                }
+              });
+
+              // Ruta raiz
+              app.get('/', (req, res) => {
+                res.status(200).json({
+                  message: 'NexShop API - Bienvenido',
+                  version: '1.0.0',
+                  endpoints: ['/health', '/api/products', '/api/users', '/api/cart']
+                });
+              });
+
+              // Rutas placeholder para el e-commerce (se implementaran en el siguiente sprint)
+              app.get('/api/products', (req, res) => {
+                res.status(200).json({ message: 'Endpoint de productos - Proximamente', data: [] });
+              });
+
+              app.get('/api/users', (req, res) => {
+                res.status(200).json({ message: 'Endpoint de usuarios - Proximamente', data: [] });
+              });
+
+              app.get('/api/cart', (req, res) => {
+                res.status(200).json({ message: 'Endpoint de carrito - Proximamente', data: [] });
+              });
+
+              // Arrancar el servidor
+              app.listen(PORT, '0.0.0.0', () => {
+                console.log('NexShop API corriendo en puerto ' + PORT);
+                console.log('DB Host: ' + process.env.DB_HOST);
+                console.log('Entorno: ' + process.env.NODE_ENV);
+              });
+              APPEOF
+
+              # 10. Arrancar la aplicacion con PM2
+              echo "--- Paso 9: Arrancando NexShop con PM2 ---"
+              cd /opt/nexshop
+              pm2 start app.js --name nexshop --time
+              pm2 startup systemd -u root --hp /root
+              pm2 save
+
+              echo "=== UserData completado exitosamente ==="
+              date
+
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${EnvironmentName}-app"
+              - Key: Project
+                Value: NexShop
+              - Key: Role
+                Value: AppServer
+
+  AppAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "${EnvironmentName}-asg"
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref AsgMinInstances
+      MaxSize: !Ref AsgMaxInstances
+      DesiredCapacity: !Ref AsgDesiredInstances
+      VPCZoneIdentifier:
+        - !Ref PrivateAppSubnet1
+        - !Ref PrivateAppSubnet2
+      TargetGroupARNs:
+        - !Ref ALBTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      # 300 segundos = 5 minutos para que la instancia arranque antes del health check
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-app"
+          PropagateAtLaunch: true
+        - Key: Project
+          Value: NexShop
+          PropagateAtLaunch: true
+
+  # Politica de escalado: escala automaticamente si CPU > 70%
+  ASGScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AppAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 70.0
+        DisableScaleIn: false
+
+  # ---------------------------------------------------------------------------
+  # SECCION 6: RDS - BASE DE DATOS MYSQL
+  # ---------------------------------------------------------------------------
+
+  # El Subnet Group le dice a RDS en que subredes puede existir
+  RDSSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: "Subnet Group para NexShop RDS MySQL"
+      SubnetIds:
+        - !Ref PrivateDBSubnet1
+        - !Ref PrivateDBSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-db-subnet-group"
+        - Key: Project
+          Value: NexShop
+
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    # Al eliminar el stack, hace un snapshot antes de borrar la BD
+    Properties:
+      DBInstanceIdentifier: !Sub "${EnvironmentName}-mysql"
+      DBName: !Ref DBName
+      DBInstanceClass: db.t3.micro
+      # Cumple con la restriccion del sandbox: db.t3.micro a db.t3.medium
+      Engine: mysql
+      EngineVersion: "8.0"
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      AllocatedStorage: 20
+      # 20 GB de almacenamiento
+      StorageType: gp2
+      MultiAZ: false
+      # RESTRICCION DEL SANDBOX: Multi-AZ no permitido
+      PubliclyAccessible: false
+      # La BD NO es accesible desde internet
+      DBSubnetGroupName: !Ref RDSSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      BackupRetentionPeriod: 7
+      # Mantiene backups automaticos por 7 dias
+      DeletionProtection: false
+      # Permite eliminar la instancia (util en sandbox)
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-rds"
+        - Key: Project
+          Value: NexShop
+
+  # ---------------------------------------------------------------------------
+  # SECCION 7: SNS - SISTEMA DE NOTIFICACIONES
+  # ---------------------------------------------------------------------------
+
+  AlertsSNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${EnvironmentName}-alerts"
+      DisplayName: "NexShop - Alertas de Infraestructura"
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+          # Se enviara un email de confirmacion. DEBES aceptarlo para recibir alertas.
+
+  # ---------------------------------------------------------------------------
+  # SECCION 8: CLOUDWATCH ALARMS
+  # ---------------------------------------------------------------------------
+
+  # Alarma 1: CPU alta en el ASG
+  CPUHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-cpu-alta"
+      AlarmDescription: >
+        ALERTA: El uso de CPU promedio supero el 70% durante 10 minutos.
+        Verificar si el ASG esta escalando correctamente.
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      # Evalua el promedio cada 5 minutos (300 segundos)
+      EvaluationPeriods: 2
+      # Dispara la alarma si ocurre 2 veces consecutivas (= 10 minutos seguidos)
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref AppAutoScalingGroup
+      AlarmActions:
+        - !Ref AlertsSNSTopic
+      OKActions:
+        - !Ref AlertsSNSTopic
+      TreatMissingData: notBreaching
+
+  # Alarma 2: Errores 5XX en el ALB (errores del servidor)
+  ALB5XXAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-alb-errores-5xx"
+      AlarmDescription: >
+        ALERTA: El ALB detecto mas de 10 errores 5XX en el ultimo minuto.
+        Revisar logs de la aplicacion Node.js.
+      MetricName: HTTPCode_Target_5XX_Count
+      Namespace: AWS/ApplicationELB
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertsSNSTopic
+      TreatMissingData: notBreaching
+
+  # Alarma 3: Instancias saludables en el Target Group
+  HealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-instancias-sin-salud"
+      AlarmDescription: >
+        ALERTA CRITICA: El numero de instancias saludables bajo a 0.
+        La aplicacion puede estar completamente caida.
+      MetricName: HealthyHostCount
+      Namespace: AWS/ApplicationELB
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      Dimensions:
+        - Name: TargetGroup
+          Value: !GetAtt ALBTargetGroup.TargetGroupFullName
+        - Name: LoadBalancer
+          Value: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertsSNSTopic
+
+# =============================================================================
+# OUTPUTS - Informacion util que CloudFormation mostrara al finalizar
+# =============================================================================
+Outputs:
+
+  WebsiteURL:
+    Description: "URL para acceder a NexShop (pegar en el navegador)"
+    Value: !Sub "http://${ApplicationLoadBalancer.DNSName}"
+    Export:
+      Name: !Sub "${EnvironmentName}-website-url"
+
+  ALBDNSName:
+    Description: "DNS del Application Load Balancer"
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub "${EnvironmentName}-alb-dns"
+
+  RDSEndpoint:
+    Description: "Host de conexion para RDS MySQL"
+    Value: !GetAtt RDSInstance.Endpoint.Address
+    Export:
+      Name: !Sub "${EnvironmentName}-rds-endpoint"
+
+  BastionInstanceId:
+    Description: "ID del Bastion Host - usar para conectarse via SSM Session Manager"
+    Value: !Ref BastionHost
+    Export:
+      Name: !Sub "${EnvironmentName}-bastion-id"
+
+  VPCId:
+    Description: "ID de la VPC creada"
+    Value: !Ref NexShopVPC
+    Export:
+      Name: !Sub "${EnvironmentName}-vpc-id"
+
+  ASGName:
+    Description: "Nombre del Auto Scaling Group"
+    Value: !Ref AppAutoScalingGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-asg-name"
+
+  SNSTopicARN:
+    Description: "ARN del topico SNS de alertas"
+    Value: !Ref AlertsSNSTopic
+    Export:
+      Name: !Sub "${EnvironmentName}-sns-arn"
